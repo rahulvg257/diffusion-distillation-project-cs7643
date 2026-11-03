@@ -1,0 +1,50 @@
+[project]
+name = "diff-dist"
+version = "0.1.0"
+description = "Does consistency distillation affect recovery in robot diffusion policies? (CS 7643 project, Push-T)"
+readme = "README.md"
+requires-python = ">=3.11,<3.13"
+license = { text = "MIT" }
+authors = [
+    { name = "Rahul Vodeb Ghosh" },
+    { name = "Eric Kim" },
+]
+dependencies = [
+    "torch>=2.4",
+    "torchvision>=0.19",
+    "numpy>=1.26",
+    "plotly>=5.24",
+    "zarr>=2.18",
+    "pymunk>=6.2,<7",
+    "pygame>=2.5",
+    "shapely>=2.0",
+    "opencv-python>=4.9",
+    "scikit-image>=0.22",
+    "gymnasium>=1.0",
+    "pyyaml>=6.0",
+    "certifi>=2024.0",
+]
+
+[dependency-groups]
+dev = [
+    "black>=24.8",
+    "pytest>=8.3",
+]
+
+[build-system]
+requires = ["uv_build>=0.8,<1.0"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = "diff_dist"
+module-root = "src"
+
+[tool.black]
+line-length = 88
+target-version = ["py311", "py312"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# Trainer tests write ~190 MB checkpoints into tmp_path; keep only failed runs.
+tmp_path_retention_policy = "failed"
+tmp_path_retention_count = 1
