@@ -1,0 +1,26 @@
+# Tiny configuration for plumbing checks on CPU: a few optimizer steps, a tiny
+# U-Net, two validation episodes with two Heun steps. Not a training recipe.
+data:
+  zarr_path: data/pusht/pusht_cchi_v7_replay.zarr
+  num_workers: 0
+  pin_memory: false
+unet:
+  down_dims: [16, 32, 64]
+sampler:
+  num_steps: 2
+optim:
+  warmup_steps: 2
+train:
+  epochs: 1
+  batch_size: 4
+  checkpoint_every_epochs: 1
+  validate_every_epochs: 1
+  device: cpu
+  output_dir: outputs/smoke_pusht
+  max_steps_per_epoch: 3
+  log_every_steps: 1
+eval:
+  n_val: 2
+  n_test: 2
+  max_steps: 32
+  bootstrap_samples: 100

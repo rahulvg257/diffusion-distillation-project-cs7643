@@ -1,0 +1,71 @@
+# EDM diffusion-policy teacher on Push-T (spec v0.3, Sec. 8 hyperparameter table).
+# Every field has the spec default; this file lists them explicitly so that the
+# resolved config dumped into checkpoints and eval.json is self-describing.
+data:
+  zarr_path: data/pusht/pusht_cchi_v7_replay.zarr
+  val_fraction: 0.10          # ours (DP: 0.02)
+  split_seed: 42
+  max_train_episodes: null    # ours: no cap (DP: 90)
+  obs_horizon: 2
+  pred_horizon: 16
+  action_horizon: 8
+  image_size: 96
+  crop_size: 84
+  num_workers: 8              # loader settings of the released DP image run
+  persistent_workers: false
+  pin_memory: true
+encoder:
+  num_keypoints: 32
+  feature_dim: 64
+  group_norm_channels_per_group: 16
+  softmax_temperature: 1.0
+unet:
+  down_dims: [512, 1024, 2048]  # published DP image widths; the low-dim DP
+                                # "small" variant is [256, 512, 1024]
+  kernel_size: 5
+  n_groups: 8
+  noise_embed_dim: 128
+edm:
+  sigma_data: 0.5
+  p_mean: -1.2
+  p_std: 1.2
+  sigma_min: 0.002
+  sigma_max: 80.0
+  rho: 7.0
+sampler:
+  num_steps: 18               # 35 NFE
+  clip_denoised: true
+loss:
+  distance: pseudo_huber      # or l2
+  pseudo_huber_c_factor: 0.00054
+ema:
+  inv_gamma: 1.0
+  power: 0.75
+  min_value: 0.0
+  max_value: 0.9999
+  update_after_step: 0
+optim:
+  lr: 1.0e-4
+  weight_decay: 1.0e-6
+  betas: [0.95, 0.999]
+  eps: 1.0e-8
+  warmup_steps: 500
+train:
+  seed: 42
+  epochs: 300
+  batch_size: 64
+  checkpoint_every_epochs: 50
+  validate_every_epochs: 50
+  device: auto                # cuda > mps > cpu
+  output_dir: outputs/teacher_pusht
+  max_steps_per_epoch: null
+  log_every_steps: 50
+eval:
+  test_seed_start: 100000
+  n_test: 50
+  val_seed_start: 200000
+  n_val: 20
+  max_steps: 300
+  success_threshold: 0.95
+  bootstrap_samples: 1000
+  bootstrap_seed: 0
