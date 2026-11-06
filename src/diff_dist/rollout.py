@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import asdict, dataclass
-from typing import Protocol, Sequence
+from typing import Callable, Protocol, Sequence
 
 import numpy as np
 import torch
@@ -50,6 +50,7 @@ def rollout_episode(
     seed: int | None = None,
     init_state: PushTState | np.ndarray | None = None,
     init_history: Sequence[dict[str, np.ndarray]] | None = None,
+    on_frame: Callable[[np.ndarray], None] | None = None,
 ) -> EpisodeRecord:
     """Run one episode; exactly one of ``seed`` or ``(init_state, init_history)``."""
     if (seed is None) == (init_state is None):
@@ -66,6 +67,8 @@ def rollout_episode(
         pose = init_state.pose if isinstance(init_state, PushTState) else init_state
         init_state_list = [float(v) for v in np.asarray(pose)]
 
+    if on_frame is not None:
+        on_frame(env.render().copy())
     step = 0
     max_coverage = 0.0
     max_reward = 0.0
@@ -78,6 +81,8 @@ def rollout_episode(
         for action in plan:
             obs, reward, terminated, truncated, info = env.step(action)
             step += 1
+            if on_frame is not None:
+                on_frame(env.render().copy())
             history.append(obs)
             coverage = float(info["coverage"])
             trace.append((step, coverage))
