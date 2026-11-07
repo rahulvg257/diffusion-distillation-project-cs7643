@@ -55,12 +55,19 @@ logger = logging.getLogger(__name__)
 # Push-T simulator canvas is 512 x 512 world units; actions and poses live there.
 WORLD_SIZE = 512.0
 DEFAULT_RENDER_SIZE = 512
-DEFAULT_N_FRAMES = 8
+DEFAULT_N_FRAMES = 6
 GIF_FPS = 10  # the environment's control rate, so the GIF plays in real time
 COVERAGE_TOLERANCE = 1e-3  # re-run must match eval.json to this on max coverage
 FIGURE_DPI = 200
 PLAN_COLOR = "tab:red"
-SUPTITLE_Y = 1.04  # lift the title clear of the per-frame step labels
+SUPTITLE_Y = 1.06  # lift the title clear of the per-frame step labels
+# Font sizes in points; the figure is typeset at roughly half its width in the
+# report, so these are about twice what would look right on screen.
+TITLE_FONTSIZE = 16
+FRAME_LABEL_FONTSIZE = 14
+AXIS_LABEL_FONTSIZE = 14
+TICK_FONTSIZE = 12
+CURVE_LEGEND_FONTSIZE = 12
 
 
 class RecordingEnv(PushTImageEnv):
@@ -169,11 +176,14 @@ def draw_figure(
     scale = render_size / WORLD_SIZE
     coverage_at = {0: 0.0, **{step: cov for step, cov in trace}}
 
+    # The action-chunk legend entry is shared with the coverage axes below so it
+    # does not cover part of the first frame.
+    chunk_handle = None
     for col, step in enumerate(steps):
         ax = fig.add_subplot(grid[0, col])
         ax.imshow(frames[step])
         chunk = plan_active_at(plans, step) * scale
-        ax.plot(
+        (chunk_handle,) = ax.plot(
             chunk[:, 0],
             chunk[:, 1],
             linestyle=":",
@@ -183,9 +193,10 @@ def draw_figure(
             color=PLAN_COLOR,
             label="executed action chunk",
         )
-        if col == 0:
-            ax.legend(loc="lower left", fontsize=6, frameon=True)
-        ax.set_title(f"t = {step}\ncoverage {coverage_at[step]:.2f}", fontsize=9)
+        ax.set_title(
+            f"t = {step}\ncoverage {coverage_at[step]:.2f}",
+            fontsize=FRAME_LABEL_FONTSIZE,
+        )
         ax.set_xlim(0, render_size)
         ax.set_ylim(render_size, 0)
         ax.set_axis_off()
@@ -205,10 +216,16 @@ def draw_figure(
         ax.axvline(step, color="0.75", linewidth=0.7)
     ax.set_xlim(0, trace_steps[-1])
     ax.set_ylim(0, 1.0)
-    ax.set_xlabel("control step")
-    ax.set_ylabel("target coverage")
-    ax.legend(loc="lower right", fontsize=8, frameon=False)
-    fig.suptitle(title, fontsize=10, y=SUPTITLE_Y)
+    ax.set_xlabel("control step", fontsize=AXIS_LABEL_FONTSIZE)
+    ax.set_ylabel("target coverage", fontsize=AXIS_LABEL_FONTSIZE)
+    ax.tick_params(labelsize=TICK_FONTSIZE)
+    ax.legend(
+        handles=[*ax.get_legend_handles_labels()[0], chunk_handle],
+        loc="lower right",
+        fontsize=CURVE_LEGEND_FONTSIZE,
+        frameon=False,
+    )
+    fig.suptitle(title, fontsize=TITLE_FONTSIZE, y=SUPTITLE_Y)
     fig.savefig(output, dpi=FIGURE_DPI, bbox_inches="tight")
     plt.close(fig)
 
