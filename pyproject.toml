@@ -23,6 +23,7 @@ dependencies = [
     "gymnasium>=1.0",
     "pyyaml>=6.0",
     "certifi>=2024.0",
+    "matplotlib>=3.11.2",
 ]
 
 [dependency-groups]
