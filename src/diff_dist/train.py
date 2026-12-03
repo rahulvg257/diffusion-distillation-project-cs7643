@@ -27,6 +27,7 @@ from diff_dist.config import (
     Config,
     apply_overrides,
     flatten_config,
+    from_dict,
     load_config,
     resolve_device,
     to_dict,
@@ -89,7 +90,15 @@ def append_metrics(path: Path, record: dict[str, Any]) -> None:
 
 
 class Trainer:
-    """Owns the model, EMA copy, optimizer, rng streams and checkpoint bookkeeping."""
+    """Owns the model, EMA copy, optimizer, rng streams and checkpoint bookkeeping.
+
+    The distillation trainer (final Alg. 4, ``diff_dist.distill``) subclasses this
+    and replaces the network construction, the update and the validation policy;
+    data, loader, schedule, checkpoint, resume and selection code are shared.
+    """
+
+    # Config keys that may differ between a checkpoint and the run resuming it.
+    resume_operational_keys = RESUME_OPERATIONAL_KEYS
 
     def __init__(self, cfg: Config) -> None:
         self.cfg = cfg
@@ -98,6 +107,28 @@ class Trainer:
         self.output_dir.mkdir(parents=True, exist_ok=True)
         logger.info("Device: %s", self.device)
 
+        self.build_data()
+        self.build_networks()
+        self.build_optimization()
+        self.epoch = 0
+        self.global_step = 0
+        self.ema_step = 0
+        self.best_selection: float | None = None
+        self.best_epoch: int | None = None
+        # Absolute path of the epoch checkpoint that was marked best, and the
+        # selection record written to selection.json; both travel with checkpoints.
+        self.best_checkpoint_path: str | None = None
+        self.selection: dict[str, Any] | None = None
+        self.manifest = build_manifest(cfg.data.zarr_path, self.device)
+        # Provenance: the manifest of the run that started training is propagated
+        # unchanged through resumes; parent_checkpoint records what was resumed.
+        self.original_manifest = self.manifest
+        self.parent_checkpoint: str | None = None
+        logger.info("Manifest: %s", json.dumps(self.manifest))
+
+    def build_data(self) -> None:
+        """Load the replay buffer, split episodes, fit normalizers, build windows."""
+        cfg = self.cfg
         buffer = load_replay_buffer(cfg.data.zarr_path)
         check_image_size(buffer, cfg.data.image_size)
         self.train_ids, self.val_ids = split_episodes(
@@ -122,6 +153,9 @@ class Trainer:
             len(self.dataset),
         )
 
+    def build_networks(self) -> None:
+        """Construct the trained network ``self.net`` and its EMA copy."""
+        cfg = self.cfg
         # nn.Module initialisation draws from torch's CPU default generator; seed
         # a forked copy of it only (torch.manual_seed would also seed every
         # accelerator, which fork_rng(devices=[]) does not restore).
@@ -137,6 +171,9 @@ class Trainer:
             count_parameters(self.net),
         )
 
+    def build_optimization(self) -> None:
+        """Rng streams, data loader, AdamW and the cosine schedule with warm-up."""
+        cfg = self.cfg
         # Separate streams: the sampler permutation must not depend on how many
         # loader iterators were created (each draws a worker base seed).
         self.shuffle_rng = torch.Generator().manual_seed(cfg.train.seed)
@@ -171,21 +208,6 @@ class Trainer:
             self.optimizer,
             lambda step: cosine_with_warmup(step, cfg.optim.warmup_steps, total_steps),
         )
-        self.epoch = 0
-        self.global_step = 0
-        self.ema_step = 0
-        self.best_selection: float | None = None
-        self.best_epoch: int | None = None
-        # Absolute path of the epoch checkpoint that was marked best, and the
-        # selection record written to selection.json; both travel with checkpoints.
-        self.best_checkpoint_path: str | None = None
-        self.selection: dict[str, Any] | None = None
-        self.manifest = build_manifest(cfg.data.zarr_path, self.device)
-        # Provenance: the manifest of the run that started training is propagated
-        # unchanged through resumes; parent_checkpoint records what was resumed.
-        self.original_manifest = self.manifest
-        self.parent_checkpoint: str | None = None
-        logger.info("Manifest: %s", json.dumps(self.manifest))
 
     # ----- checkpointing -------------------------------------------------------
     def checkpoint_payload(self) -> dict[str, Any]:
@@ -242,10 +264,12 @@ class Trainer:
             mismatches.append("train_episode_ids")
         if payload["val_episode_ids"] != self.val_ids.tolist():
             mismatches.append("val_episode_ids")
-        saved = flatten_config(payload["config"])
+        # Keys added to the config after the checkpoint was written take their
+        # defaults, so a checkpoint from before the final stage still resumes.
+        saved = flatten_config(to_dict(from_dict(Config, payload["config"])))
         current = flatten_config(to_dict(self.cfg))
         for key in sorted(set(saved) | set(current)):
-            if key in RESUME_OPERATIONAL_KEYS:
+            if key in self.resume_operational_keys:
                 continue
             if saved.get(key) != current.get(key):
                 mismatches.append(f"config.{key}")
@@ -287,9 +311,17 @@ class Trainer:
                 rng["device_type"],
                 self.device,
             )
+        self.restore_extra_state(payload)
         logger.info(
             "Resumed from %s at epoch %d, step %d", path, self.epoch, self.global_step
         )
+
+    def restore_extra_state(self, payload: dict[str, Any]) -> None:
+        """Hook for subclasses that checkpoint more than the base trainer."""
+
+    def epoch_record_extras(self) -> dict[str, Any]:
+        """Hook: extra per-epoch entries for ``metrics.jsonl`` (none for the teacher)."""
+        return {}
 
     def write_selection(self) -> None:
         with (self.output_dir / SELECTION_FILE).open("w") as handle:
@@ -507,6 +539,7 @@ class Trainer:
                 "global_step": self.global_step,
                 "train_loss": train_loss,
                 "lr": self.scheduler.get_last_lr()[0],
+                **self.epoch_record_extras(),
             }
             is_last = self.epoch == cfg.train.epochs
             # Validation keeps a fixed cadence (Sec. 7.2); the config guarantees the

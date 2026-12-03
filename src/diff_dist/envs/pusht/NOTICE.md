@@ -50,6 +50,30 @@ with `# PORT:` comments in the source and listed here.
    `block_cog` / `damping` overrides) so `set_state_exact` can build a space before
    any `reset`.
 7. Import path of `DrawOptions` changed to `diff_dist.envs.pusht.pymunk_override`.
+8. **Additions for the perturbation-recovery study** (final-stage spec
+   `docs/pseudocode/final/final_pusht_ctm_student_recovery.tex`, Sec. 6,
+   Algs. 9-11). None of them changes dynamics, rendering, reward or termination,
+   and none is called by `reset` or `step`.
+   - `set_state_full(state)`: like `set_state_exact`, but takes a `PushTState`
+     only and restores the stored agent velocity, block velocity and block
+     angular velocity instead of zeroing them. No physics step; re-renders;
+     returns `(obs, info)`. The solver's contact caches are not restored.
+   - `rebuild_space()`: replaces the pymunk space by a freshly built one (the
+     body of upstream's `reset()` before the state is set, i.e. `_setup_space()`)
+     and clears `latest_action`, so nothing carries over between trials.
+   - `collision_slop`, `agent_radius` (properties): the collision slop of the
+     current space and the radius of the agent's circle shape, read from pymunk.
+   - `penetration_depth(state)`: `max(0, max_j [r_agent - d_j])`, where `d_j`
+     is pymunk's signed point-query distance (negative inside) from the agent
+     centre to block polygon `j`, evaluated on a detached copy of the block
+     placed at the pose of `state` (`Shape.cache_bb()` updates its geometry).
+   - `wall_interior()` / `block_inside_walls(state)`: the square left free by
+     the four wall segments (centre lines moved inwards by the segment radius),
+     and whether every block vertex at the pose of `state` lies inside it.
+   - `coverage_of_state(state)`: the coverage formula of `_coverage()` applied
+     to the detached block copy at the pose of `state`.
+   - `_detached_block(pose)`: helper building that copy (same mass, moment,
+     centre of gravity and polygon vertices as the block; member of no space).
 
 ## Modifications to `pusht_image_env.py`
 

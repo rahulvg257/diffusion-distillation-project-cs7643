@@ -29,12 +29,15 @@ from diff_dist.data.download import (
 )
 from diff_dist.data.normalizer import LinearNormalizer, normalizers_from_dict
 from diff_dist.envs.pusht import UPSTREAM_COMMIT
-from diff_dist.policy import Policy, TeacherNet
+from diff_dist.policy import Policy, StudentNet, TeacherNet
 
 logger = logging.getLogger(__name__)
 
 CHECKPOINT_FORMAT_VERSION = 1
 LOCKFILE_NAME = "uv.lock"
+# Value of the "kind" entry of a student checkpoint (final Sec. 3.4); teacher
+# checkpoints written before the final stage carry no "kind" entry.
+STUDENT_CHECKPOINT_KIND = "student"
 
 
 def repo_root() -> Path:
@@ -111,14 +114,16 @@ def load_checkpoint(path: str | Path) -> dict[str, Any]:
     return payload
 
 
-def policy_from_checkpoint(
-    payload: dict[str, Any],
-    device: str,
-    num_steps: int | None = None,
-    clip_denoised: bool | None = None,
-    use_ema: bool = True,
-) -> tuple[Policy, Config, dict[str, LinearNormalizer]]:
-    """Rebuild the network from the stored config and weights and wrap it as a policy."""
+def is_student_checkpoint(payload: dict[str, Any]) -> bool:
+    return payload.get("kind") == STUDENT_CHECKPOINT_KIND
+
+
+def teacher_net_from_checkpoint(
+    payload: dict[str, Any], use_ema: bool = True
+) -> tuple[TeacherNet, Config, dict[str, LinearNormalizer]]:
+    """Rebuild the teacher network (on the CPU) from a teacher checkpoint."""
+    if is_student_checkpoint(payload):
+        raise ValueError("Expected a teacher checkpoint, got a student checkpoint")
     cfg = from_dict(Config, payload["config"])
     # Module construction draws from torch's CPU default generator; seed a forked
     # copy of it only (torch.manual_seed would also seed every accelerator).
@@ -127,7 +132,57 @@ def policy_from_checkpoint(
         net = TeacherNet(cfg)
     net.load_state_dict(payload["ema_model" if use_ema else "model"])
     normalizers = normalizers_from_dict(payload["normalizers"])
+    return net, cfg, normalizers
+
+
+def policy_from_checkpoint(
+    payload: dict[str, Any],
+    device: str,
+    num_steps: int | None = None,
+    clip_denoised: bool | None = None,
+    use_ema: bool = True,
+    sampler_kind: str | None = None,
+) -> tuple[Policy, Config, dict[str, LinearNormalizer]]:
+    """Rebuild the network from the stored config and weights and wrap it as a policy."""
+    net, cfg, normalizers = teacher_net_from_checkpoint(payload, use_ema)
     policy = Policy(
-        net, normalizers, cfg, device, num_steps=num_steps, clip_denoised=clip_denoised
+        net,
+        normalizers,
+        cfg,
+        device,
+        num_steps=num_steps,
+        clip_denoised=clip_denoised,
+        sampler_kind=sampler_kind,
     )
     return policy, cfg, normalizers
+
+
+def student_net_from_checkpoint(
+    payload: dict[str, Any], use_ema: bool = True
+) -> tuple[StudentNet, Config]:
+    """Rebuild the student network (on the CPU) from a student checkpoint.
+
+    ``use_ema`` selects the evaluation-EMA weights (M-Sec. 7.2 fixes EMA weights
+    for teacher and student alike) instead of the online weights.
+    """
+    if not is_student_checkpoint(payload):
+        raise ValueError("Expected a student checkpoint (kind='student')")
+    cfg = from_dict(Config, payload["config"])
+    with torch.random.fork_rng(devices=[]):
+        torch.default_generator.manual_seed(cfg.train.seed)
+        net = StudentNet(cfg)
+    net.load_state_dict(payload["ema_model" if use_ema else "model"])
+    return net, cfg
+
+
+def check_teacher_reference(
+    student_payload: dict[str, Any], teacher_sha256: str
+) -> None:
+    """Fail unless ``teacher_sha256`` is the teacher the student was distilled from."""
+    recorded = student_payload["teacher_checkpoint"]["sha256"]
+    if recorded != teacher_sha256:
+        raise ValueError(
+            "The student checkpoint was distilled from a teacher checkpoint with "
+            f"SHA-256 {recorded}, but the supplied teacher checkpoint has "
+            f"{teacher_sha256}"
+        )

@@ -371,6 +371,142 @@ class PushTEnv(gym.Env):
         info = self._get_info(self._coverage())
         return observation, info
 
+    # PORT: additions for the perturbation-recovery study (final spec Sec. 6,
+    # Algs. 9-11): velocity-preserving state restore, an explicit rebuild of the
+    # physics space and the geometric quantities of the validity check.
+    def rebuild_space(self):
+        """Replace the physics space by a freshly built one (no state carried over).
+
+        Bodies return to their construction poses; call :meth:`set_state_full`
+        afterwards. The last rendered command marker is cleared as well.
+        """
+        self._setup_space()
+        self.latest_action = None
+
+    def set_state_full(self, state):
+        """Set poses *and* velocities, do not step physics, re-render.
+
+        ``state`` is a :class:`PushTState` (as returned by :meth:`get_state`):
+        positions in simulator units, the block angle in radians, linear
+        velocities in units/s and the block's angular velocity in rad/s. As in
+        :meth:`set_state_exact` the block angle is assigned before its position.
+        Returns ``(obs, info)`` like :meth:`reset`. The solver's internal contact
+        caches are not part of the state and cannot be restored.
+        """
+        if not isinstance(state, PushTState):
+            raise TypeError(f"Expected a PushTState, got {type(state)}")
+        if state.pose.shape != (5,):
+            raise ValueError(f"Expected a 5-vector pose, got shape {state.pose.shape}")
+        if self.space is None:
+            self._setup_space()
+        pose = state.pose.tolist()
+        self.agent.position = pose[:2]
+        self.agent.velocity = tuple(float(v) for v in state.agent_velocity)
+        self.block.angle = pose[4]
+        self.block.position = pose[2:4]
+        self.block.velocity = tuple(float(v) for v in state.block_velocity)
+        self.block.angular_velocity = float(state.block_angular_velocity)
+        # Refresh collision caches without advancing the simulation.
+        self.space.reindex_shapes_for_body(self.agent)
+        self.space.reindex_shapes_for_body(self.block)
+        self.n_contact_points = 0
+        observation = self._get_obs()
+        info = self._get_info(self._coverage())
+        return observation, info
+
+    @property
+    def collision_slop(self):
+        """Collision slop of the current physics space (simulator units)."""
+        if self.space is None:
+            self._setup_space()
+        return self.space.collision_slop
+
+    @property
+    def agent_radius(self):
+        """Radius of the agent disc, read from its collision shape."""
+        if self.space is None:
+            self._setup_space()
+        (shape,) = self.agent.shapes
+        return shape.radius
+
+    def _detached_block(self, pose):
+        """A copy of the block's body and polygons placed at ``pose``.
+
+        The copy belongs to no space, so placing it never touches the
+        simulation. ``cache_bb`` updates each polygon's world-space geometry to
+        the body's pose, which point queries and vertex look-ups rely on.
+        """
+        if self.space is None:
+            self._setup_space()
+        body = pymunk.Body(self.block.mass, self.block.moment)
+        body.center_of_gravity = self.block.center_of_gravity
+        # ``Body.shapes`` is a set; sorting the polygons by their local vertices
+        # makes every quantity derived from the copy independent of its order.
+        polygons = sorted(
+            [tuple(vertex) for vertex in shape.get_vertices()]
+            for shape in self.block.shapes
+        )
+        shapes = [pymunk.Poly(body, polygon) for polygon in polygons]
+        body.angle = float(pose[4])
+        body.position = (float(pose[2]), float(pose[3]))
+        for shape in shapes:
+            shape.cache_bb()
+        return body, shapes
+
+    def penetration_depth(self, state):
+        """Largest per-polygon penetration of the agent disc into the block.
+
+        ``max(0, max_j [r_agent - d_j])`` with ``d_j`` pymunk's *signed*
+        point-query distance (negative inside) from the agent centre to block
+        polygon ``j`` at the pose of ``state`` (final Alg. 10, line 2). An agent
+        centre inside a polygon therefore gives more than the agent radius.
+        """
+        _, shapes = self._detached_block(state.pose)
+        agent_centre = (float(state.pose[0]), float(state.pose[1]))
+        deepest = max(
+            self.agent_radius - shape.point_query(agent_centre).distance
+            for shape in shapes
+        )
+        return max(0.0, deepest)
+
+    def wall_interior(self):
+        """``(low, high)`` of the square the walls leave free, in simulator units.
+
+        Read from the wall segments of the space: the inner face of a wall is
+        its centre line moved inwards by the segment radius.
+        """
+        if self.space is None:
+            self._setup_space()
+        walls = [
+            shape
+            for shape in self.space.static_body.shapes
+            if isinstance(shape, pymunk.Segment)
+        ]
+        centre_lines = [
+            c for wall in walls for point in (wall.a, wall.b) for c in point
+        ]
+        radius = max(wall.radius for wall in walls)
+        return min(centre_lines) + radius, max(centre_lines) - radius
+
+    def block_inside_walls(self, state):
+        """True if every block vertex at the pose of ``state`` lies inside the walls."""
+        body, shapes = self._detached_block(state.pose)
+        low, high = self.wall_interior()
+        return all(
+            low <= coordinate <= high
+            for shape in shapes
+            for vertex in shape.get_vertices()
+            for coordinate in body.local_to_world(vertex)
+        )
+
+    def coverage_of_state(self, state):
+        """Goal coverage of the block at the pose of ``state`` (as ``_coverage``)."""
+        body, shapes = self._detached_block(state.pose)
+        goal_body = self._get_goal_pose_body(self.goal_pose)
+        goal_geom = pymunk_to_shapely(goal_body, shapes)
+        block_geom = pymunk_to_shapely(body, shapes)
+        return goal_geom.intersection(block_geom).area / goal_geom.area
+
     def _set_state_local(self, state_local):
         agent_pos_local = state_local[:2]
         block_pose_local = state_local[2:]

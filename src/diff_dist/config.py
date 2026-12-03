@@ -3,7 +3,13 @@
 Unknown keys are rejected so that a typo in a YAML file cannot silently fall back to
 a default. ``to_dict`` produces a plain, JSON/YAML-serializable mapping that is dumped
 verbatim into every checkpoint and ``eval.json`` (spec Sec. 9). Defaults follow the
-hyperparameter table of ``docs/pseudocode/baseline_pusht_edm_teacher.tex``.
+hyperparameter table of
+``docs/pseudocode/milestone/baseline_pusht_edm_teacher.tex``.
+
+The sections ``student``, ``latency`` and ``recovery`` and the field
+``sampler.kind`` belong to the final stage; their defaults follow the
+hyperparameter table (final Sec. 8) of
+``docs/pseudocode/final/final_pusht_ctm_student_recovery.tex``.
 """
 
 from __future__ import annotations
@@ -23,6 +29,52 @@ PUBLISHED_UNET_WIDTHS = (512, 1024, 2048)
 PSEUDO_HUBER_C_FACTOR = 0.00054
 DP_TEST_SEED_START = 100000
 VALIDATION_SEED_START = 200000
+
+# Final-stage choices (final Secs. 3-6). Samplers a planning call can use.
+SAMPLER_HEUN = "heun"
+SAMPLER_EULER = "euler"
+SAMPLER_STUDENT = "student"
+SAMPLER_KINDS = (SAMPLER_HEUN, SAMPLER_EULER, SAMPLER_STUDENT)
+# Final Alg. 7: what to do with plan entries whose control step has passed.
+STALE_SKIP = "skip"
+STALE_REPLAY = "replay"
+STALE_RULES = (STALE_SKIP, STALE_REPLAY)
+# Final Sec. 3.3: regression target of the denoising (DSM) term.
+DSM_TARGET_DIAGONAL = "diagonal"
+DSM_TARGET_JUMP_TO_MIN = "jump_to_min"
+DSM_TARGETS = (DSM_TARGET_DIAGONAL, DSM_TARGET_JUMP_TO_MIN)
+# Final Eq. 3: ``student.dsm_weight`` is this keyword or a fixed non-negative float.
+DSM_WEIGHT_ADAPTIVE = "adaptive"
+# Final Table 1: arm name -> (sampler kind, step count N). ``T-1`` is the
+# one-evaluation denoiser policy (Heun and Euler coincide at N = 1).
+ARM_TEACHER_REFERENCE = "T-H18"
+ARM_STUDENT = "S-1"
+ARM_SAMPLERS: dict[str, tuple[str, int]] = {
+    ARM_TEACHER_REFERENCE: (SAMPLER_HEUN, 18),
+    ARM_STUDENT: (SAMPLER_STUDENT, 1),
+    "T-H8": (SAMPLER_HEUN, 8),
+    "T-H4": (SAMPLER_HEUN, 4),
+    "T-H2": (SAMPLER_HEUN, 2),
+    "T-1": (SAMPLER_HEUN, 1),
+    "T-E8": (SAMPLER_EULER, 8),
+    "T-E4": (SAMPLER_EULER, 4),
+    "T-E2": (SAMPLER_EULER, 2),
+    "T-E18": (SAMPLER_EULER, 18),
+}
+# Final Table 1, caption: recovery arms in priority order (T-E18 has no recovery
+# cell); the two arms that also run with physics live during inference.
+RECOVERY_ARM_PRIORITY = (
+    ARM_TEACHER_REFERENCE,
+    ARM_STUDENT,
+    "T-H8",
+    "T-H4",
+    "T-H2",
+    "T-1",
+    "T-E4",
+    "T-E8",
+    "T-E2",
+)
+LIVE_ARMS = (ARM_TEACHER_REFERENCE, ARM_STUDENT)
 
 
 @dataclass
@@ -82,6 +134,8 @@ class SamplerConfig:
 
     num_steps: int = 18
     clip_denoised: bool = True
+    # Final Sec. 4: sampler behind a planning call (Heun-N, Euler-N or the student).
+    kind: Literal["heun", "euler", "student"] = SAMPLER_HEUN
 
 
 @dataclass
@@ -144,6 +198,74 @@ class EvalConfig:
 
 
 @dataclass
+class StudentConfig:
+    """CTM student and its distillation (final Secs. 2-3, hyperparameters Sec. 8)."""
+
+    # Teacher checkpoint the student is distilled from (final Sec. 1, fixed inputs).
+    teacher_checkpoint: str = "outputs/teacher_pusht_seed42/checkpoints/best.pt"
+    # M: Karras levels of the distillation grid = the teacher's sampling grid.
+    n_levels: int = 18
+    # Dropout rate p of every student and target pass during training (CP).
+    dropout: float = 0.2
+    # mu of the target network; 0 = current student under stop-gradient (CP code).
+    target_decay: float = 0.0
+    dsm_target: Literal["diagonal", "jump_to_min"] = DSM_TARGET_DIAGONAL
+    # "adaptive" (final Eq. 3, CTM Sec. 3.3) or a fixed non-negative weight w.
+    dsm_weight: str | float = DSM_WEIGHT_ADAPTIVE
+    # alpha and beta of final Eq. 3.
+    ctm_scale: float = 1.0
+    dsm_scale: float = 1.0
+    # epsilon_w of final Eq. 3.
+    adaptive_weight_eps: float = 1.0e-8
+    # DSM times, Karras-ramp half: xi ~ U[0, dsm_ramp_max] (CTM App. D / CP code).
+    dsm_ramp_max: float = 0.7
+    # Standard deviation of the student's prior draw x_T (normalized action
+    # units); None means sigma_max, the teacher's own draw (final Alg. 5).
+    prior_scale: float | None = None
+
+
+@dataclass
+class LatencyConfig:
+    """Wall-clock latency measurement and the latency model (final Algs. 7-8)."""
+
+    n_warmup: int = 20
+    n_measure: int = 200
+    # Control period Delta t in seconds (Push-T runs at 10 Hz).
+    control_period_s: float = 0.1
+    stale_rule: Literal["skip", "replay"] = STALE_SKIP
+    # Seed of the noise generator used by the timed planning calls.
+    noise_seed: int = 0
+
+
+@dataclass
+class RecoveryConfig:
+    """Perturbation-recovery study and its analysis (final Secs. 6-7)."""
+
+    # Snapshot seeds are the DP test seeds (milestone report Sec. 3.3).
+    snapshot_seed_start: int = DP_TEST_SEED_START
+    n_snapshot_seeds: int = 50
+    # t_snap: control step of the reference rollout at which the state is stored.
+    snapshot_step: int = 50
+    # Block displacement levels delta in simulator units (pixels of the 512 window).
+    levels: tuple[float, ...] = (0.0, 10.0, 20.0, 40.0)
+    # Block rotation Delta theta in radians applied with every displacement.
+    rotation: float = 0.0
+    # S_max: control steps of every recovery trial.
+    max_steps: int = 250
+    # Study seed (varsigma) of the per-trial noise generators.
+    study_seed: int = 0
+    arms: tuple[str, ...] = RECOVERY_ARM_PRIORITY
+    live_arms: tuple[str, ...] = LIVE_ARMS
+    # K: noise draws per start history in the action-gap diagnostic (final Alg. 12).
+    action_gap_draws: int = 4
+    # Start histories per batched network call of the action-gap diagnostic.
+    action_gap_batch_histories: int = 16
+    # B and seed of the snapshot-cluster bootstrap (final Alg. 13).
+    bootstrap_samples: int = 10000
+    bootstrap_seed: int = 0
+
+
+@dataclass
 class Config:
     """Top-level configuration for the EDM teacher baseline."""
 
@@ -157,6 +279,9 @@ class Config:
     optim: OptimConfig = field(default_factory=OptimConfig)
     train: TrainConfig = field(default_factory=TrainConfig)
     eval: EvalConfig = field(default_factory=EvalConfig)
+    student: StudentConfig = field(default_factory=StudentConfig)
+    latency: LatencyConfig = field(default_factory=LatencyConfig)
+    recovery: RecoveryConfig = field(default_factory=RecoveryConfig)
 
     def __post_init__(self) -> None:
         """Reject budgets that would leave the final epoch unvalidated (Sec. 7.2)."""
@@ -171,6 +296,106 @@ class Config:
                 f"data.crop_size={self.data.crop_size} must be smaller than "
                 f"data.image_size={self.data.image_size}"
             )
+        if self.sampler.kind not in SAMPLER_KINDS:
+            raise ValueError(
+                f"sampler.kind='{self.sampler.kind}' must be one of {SAMPLER_KINDS}"
+            )
+        _validate_student(self.student)
+        _validate_latency(self.latency)
+        _validate_recovery(self.recovery)
+
+
+def _is_number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _validate_student(student: StudentConfig) -> None:
+    """Range checks of the ``student`` section (final Sec. 8)."""
+    if student.n_levels < 2:
+        raise ValueError(
+            f"student.n_levels={student.n_levels} must be >= 2 (adjacent t > u)"
+        )
+    if not 0.0 <= student.dropout < 1.0:
+        raise ValueError(f"student.dropout={student.dropout} must lie in [0, 1)")
+    if not 0.0 <= student.target_decay < 1.0:
+        raise ValueError(
+            f"student.target_decay={student.target_decay} must lie in [0, 1)"
+        )
+    if student.dsm_target not in DSM_TARGETS:
+        raise ValueError(
+            f"student.dsm_target='{student.dsm_target}' must be one of {DSM_TARGETS}"
+        )
+    weight = student.dsm_weight
+    if weight != DSM_WEIGHT_ADAPTIVE and not (_is_number(weight) and weight >= 0):
+        raise ValueError(
+            f"student.dsm_weight={weight!r} must be '{DSM_WEIGHT_ADAPTIVE}' or a "
+            "non-negative number"
+        )
+    if student.ctm_scale <= 0 or student.dsm_scale < 0:
+        raise ValueError(
+            f"student.ctm_scale={student.ctm_scale} must be > 0 and "
+            f"student.dsm_scale={student.dsm_scale} must be >= 0"
+        )
+    if student.adaptive_weight_eps <= 0:
+        raise ValueError(
+            f"student.adaptive_weight_eps={student.adaptive_weight_eps} must be > 0"
+        )
+    if not 0.0 < student.dsm_ramp_max <= 1.0:
+        raise ValueError(
+            f"student.dsm_ramp_max={student.dsm_ramp_max} must lie in (0, 1]"
+        )
+    if student.prior_scale is not None and student.prior_scale <= 0:
+        raise ValueError(
+            f"student.prior_scale={student.prior_scale} must be positive or null"
+        )
+
+
+def _validate_latency(latency: LatencyConfig) -> None:
+    """Range checks of the ``latency`` section (final Algs. 7-8)."""
+    if latency.n_warmup < 0 or latency.n_measure < 1:
+        raise ValueError(
+            f"latency.n_warmup={latency.n_warmup} must be >= 0 and "
+            f"latency.n_measure={latency.n_measure} must be >= 1"
+        )
+    if latency.control_period_s <= 0:
+        raise ValueError(
+            f"latency.control_period_s={latency.control_period_s} must be positive"
+        )
+    if latency.stale_rule not in STALE_RULES:
+        raise ValueError(
+            f"latency.stale_rule='{latency.stale_rule}' must be one of {STALE_RULES}"
+        )
+
+
+def _validate_recovery(recovery: RecoveryConfig) -> None:
+    """Range checks of the ``recovery`` section (final Secs. 6-7)."""
+    levels = recovery.levels
+    if len(levels) == 0 or any(level < 0 for level in levels):
+        raise ValueError(f"recovery.levels={levels} must be non-empty and >= 0")
+    if len(set(levels)) != len(levels):
+        raise ValueError(f"recovery.levels={levels} must not repeat a level")
+    positive = {
+        "n_snapshot_seeds": recovery.n_snapshot_seeds,
+        "snapshot_step": recovery.snapshot_step,
+        "max_steps": recovery.max_steps,
+        "action_gap_draws": recovery.action_gap_draws,
+        "action_gap_batch_histories": recovery.action_gap_batch_histories,
+        "bootstrap_samples": recovery.bootstrap_samples,
+    }
+    for name, value in positive.items():
+        if value < 1:
+            raise ValueError(f"recovery.{name}={value} must be >= 1")
+    unknown = [arm for arm in recovery.arms if arm not in ARM_SAMPLERS]
+    if unknown:
+        raise ValueError(
+            f"recovery.arms contains unknown arms {unknown}; "
+            f"known: {sorted(ARM_SAMPLERS)}"
+        )
+    missing = [arm for arm in recovery.live_arms if arm not in recovery.arms]
+    if missing:
+        raise ValueError(
+            f"recovery.live_arms {missing} are not listed in recovery.arms"
+        )
 
 
 def flatten_config(data: dict[str, Any], prefix: str = "") -> dict[str, Any]:

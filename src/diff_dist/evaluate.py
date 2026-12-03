@@ -3,6 +3,10 @@
 
 CLI: ``python -m diff_dist.evaluate --checkpoint PATH [--seed-set test|val]
 [--num-steps N] [--n-episodes K] [--output-dir DIR] [--device DEV]``.
+
+Final stage: ``--sampler-kind euler`` evaluates the Euler arms (final Alg. 6) and
+``--student-checkpoint PATH`` the one-step student (final Alg. 5) with the
+teacher checkpoint it was distilled from given as ``--checkpoint``.
 """
 
 from __future__ import annotations
@@ -17,10 +21,25 @@ from typing import Any, Callable, Sequence
 import numpy as np
 import torch
 
-from diff_dist.checkpoint import git_hash, load_checkpoint, policy_from_checkpoint
-from diff_dist.config import Config, resolve_device, to_dict
+from diff_dist.checkpoint import (
+    check_teacher_reference,
+    git_hash,
+    load_checkpoint,
+    policy_from_checkpoint,
+    student_net_from_checkpoint,
+    teacher_net_from_checkpoint,
+)
+from diff_dist.config import (
+    SAMPLER_KINDS,
+    SAMPLER_STUDENT,
+    Config,
+    resolve_device,
+    to_dict,
+)
+from diff_dist.data.download import sha256_of_file
 from diff_dist.envs.pusht import PushTImageEnv
 from diff_dist.logging_utils import setup_logging
+from diff_dist.policy import Policy
 from diff_dist.rollout import ActFn, EpisodeRecord, rollout_episode
 
 logger = logging.getLogger(__name__)
@@ -172,18 +191,64 @@ def run_evaluation(
     num_steps: int | None = None,
     n_episodes: int | None = None,
     clip_denoised: bool | None = None,
+    sampler_kind: str | None = None,
+    student_checkpoint_path: Path | None = None,
 ) -> dict[str, Any]:
+    """Evaluate one checkpoint on a fixed seed set and write ``eval.json``.
+
+    ``checkpoint_path`` is always a teacher checkpoint. With
+    ``student_checkpoint_path`` the one-step student distilled from it is
+    evaluated (EMA weights, the teacher's frozen encoder); otherwise the teacher
+    with the Heun or Euler sampler selected by ``sampler_kind``.
+    """
     payload = load_checkpoint(checkpoint_path)
-    policy, cfg, _ = policy_from_checkpoint(
-        payload, device, num_steps=num_steps, clip_denoised=clip_denoised
-    )
+    evaluated_path = checkpoint_path
+    extra: dict[str, Any] = {}
+    if student_checkpoint_path is not None:
+        if sampler_kind not in (None, SAMPLER_STUDENT):
+            raise ValueError(
+                "A student checkpoint is evaluated with the student sampler"
+            )
+        student_payload = load_checkpoint(student_checkpoint_path)
+        teacher_sha256 = sha256_of_file(checkpoint_path)
+        check_teacher_reference(student_payload, teacher_sha256)
+        teacher, _, normalizers = teacher_net_from_checkpoint(payload)
+        student, cfg = student_net_from_checkpoint(student_payload)
+        policy = Policy(
+            teacher,
+            normalizers,
+            cfg,
+            device,
+            clip_denoised=clip_denoised,
+            sampler_kind=SAMPLER_STUDENT,
+            student=student,
+        )
+        extra["teacher_checkpoint"] = {
+            "path": str(checkpoint_path),
+            "sha256": teacher_sha256,
+        }
+        payload = student_payload
+        evaluated_path = student_checkpoint_path
+    else:
+        if sampler_kind == SAMPLER_STUDENT:
+            raise ValueError("The student sampler needs --student-checkpoint")
+        policy, cfg, _ = policy_from_checkpoint(
+            payload,
+            device,
+            num_steps=num_steps,
+            clip_denoised=clip_denoised,
+            sampler_kind=sampler_kind,
+        )
     seeds = seed_list(cfg, seed_set, n_episodes)
     logger.info(
-        "Evaluating %s on %d %s seeds, N=%d Heun steps, clip_denoised=%s, device=%s",
-        checkpoint_path,
+        "Evaluating %s on %d %s seeds, sampler %s, N=%d steps (%d NFE), "
+        "clip_denoised=%s, device=%s",
+        evaluated_path,
         len(seeds),
         seed_set,
+        policy.sampler_kind,
         policy.num_steps,
+        policy.nfe,
         policy.clip_denoised,
         device,
     )
@@ -191,17 +256,20 @@ def run_evaluation(
     evaluation = {
         "seed_set": seed_set,
         "seeds": seeds,
+        "sampler_kind": policy.sampler_kind,
         "num_steps": policy.num_steps,
+        "nfe": policy.nfe,
         "clip_denoised": policy.clip_denoised,
         "max_steps": cfg.eval.max_steps,
         "device": device,
         "weights": "ema",
         "checkpoint_epoch": payload["epoch"],
+        **extra,
     }
     write_eval_json(
         output_dir,
         cfg,
-        str(checkpoint_path),
+        str(evaluated_path),
         payload["manifest"],
         evaluation,
         records,
@@ -214,7 +282,19 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--checkpoint", type=Path, required=True)
     parser.add_argument("--seed-set", choices=SEED_SETS, default="test")
-    parser.add_argument("--num-steps", type=int, default=None, help="Heun steps N")
+    parser.add_argument("--num-steps", type=int, default=None, help="Sampler steps N")
+    parser.add_argument(
+        "--sampler-kind",
+        choices=SAMPLER_KINDS,
+        default=None,
+        help="Sampler of the planning call (default: the checkpoint config's)",
+    )
+    parser.add_argument(
+        "--student-checkpoint",
+        type=Path,
+        default=None,
+        help="Evaluate this student; --checkpoint is the teacher it was distilled from",
+    )
     parser.add_argument("--n-episodes", type=int, default=None)
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--device", default="auto")
@@ -234,6 +314,8 @@ def main() -> None:
         num_steps=args.num_steps,
         n_episodes=args.n_episodes,
         clip_denoised=False if args.no_clip_denoised else None,
+        sampler_kind=args.sampler_kind,
+        student_checkpoint_path=args.student_checkpoint,
     )
 
 

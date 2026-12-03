@@ -1,6 +1,10 @@
 """EDM machinery (Karras et al., 2022): preconditioning, noise sampling, loss, EMA
 decay and the deterministic Heun sampler (spec Secs. 3.3-5).
 
+Final stage: :func:`heun_step` (final Alg. 2) is factored out of
+:func:`heun_sample` and :func:`euler_sample` (final Alg. 6) is the first-order
+few-step control.
+
 Action tensors are ``(B, T_p, 2)`` throughout; the raw network is channel-first
 and the wrapper transposes at the boundary.
 """
@@ -71,6 +75,24 @@ def pseudo_huber_constant(cfg: LossConfig, n_coords: int) -> float:
     return cfg.pseudo_huber_c_factor * math.sqrt(n_coords)
 
 
+def sample_distance(
+    prediction: torch.Tensor, target: torch.Tensor, loss_cfg: LossConfig
+) -> torch.Tensor:
+    """Per-sample distance ``d(prediction_b, target_b)`` of shape ``(B,)``.
+
+    ``d`` is the vector pseudo-Huber distance ``sqrt(||r||^2 + c_h^2) - c_h`` over
+    all coordinates of a sample (Song & Dhariwal, 2023), or squared L2. Shared by
+    the teacher objective (M-Alg. 4) and the student losses (final Alg. 3).
+    """
+    squared_error = ((prediction - target) ** 2).flatten(1).sum(dim=1)
+    if loss_cfg.distance == "pseudo_huber":
+        c_h = pseudo_huber_constant(loss_cfg, prediction[0].numel())
+        return torch.sqrt(squared_error + c_h**2) - c_h
+    if loss_cfg.distance == "l2":
+        return squared_error
+    raise ValueError(f"Unknown loss distance '{loss_cfg.distance}'")
+
+
 def edm_loss(
     prediction: torch.Tensor,
     target: torch.Tensor,
@@ -83,14 +105,7 @@ def edm_loss(
     ``d`` is the vector pseudo-Huber distance ``sqrt(||r||^2 + c_h^2) - c_h`` over
     all coordinates of a sample (Song & Dhariwal, 2023), or squared L2.
     """
-    squared_error = ((prediction - target) ** 2).flatten(1).sum(dim=1)
-    if loss_cfg.distance == "pseudo_huber":
-        c_h = pseudo_huber_constant(loss_cfg, prediction[0].numel())
-        distance = torch.sqrt(squared_error + c_h**2) - c_h
-    elif loss_cfg.distance == "l2":
-        distance = squared_error
-    else:
-        raise ValueError(f"Unknown loss distance '{loss_cfg.distance}'")
+    distance = sample_distance(prediction, target, loss_cfg)
     return (loss_weight(sigma, sigma_data) * distance).mean()
 
 
@@ -174,12 +189,72 @@ def heun_sample(
         t_cur = sigmas[i].to(device=x.device, dtype=x.dtype)
         t_next = sigmas[i + 1].to(device=x.device, dtype=x.dtype)
         sigma_cur = t_cur.expand(batch)
-        slope = (x - denoise(x, sigma_cur)) / t_cur
-        x_next = x + (t_next - t_cur) * slope
         if t_next != 0:
-            sigma_next = t_next.expand(batch)
-            slope_next = (x_next - denoise(x_next, sigma_next)) / t_next
-            x_next = x + (t_next - t_cur) * 0.5 * (slope + slope_next)
-        x = x_next
+            x = heun_step(denoise, x, sigma_cur, t_next.expand(batch))
+        else:
+            x = euler_step(denoise, x, sigma_cur, t_next.expand(batch))
+        trajectory.append(x)
+    return trajectory if return_trajectory else x
+
+
+def _per_sample(level: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
+    """Reshape a ``(B,)`` level tensor so that it broadcasts over ``x``'s other axes."""
+    return level.reshape(-1, *([1] * (x.dim() - 1)))
+
+
+def euler_step(
+    denoise: DenoiseFn, x: torch.Tensor, t: torch.Tensor, u: torch.Tensor
+) -> torch.Tensor:
+    """One Euler step ``x + (u - t) (x - D(x, t)) / t`` with per-sample ``(B,)`` levels.
+
+    This is the predictor of M-Alg. 5 (lines 7-8) and the update of final Alg. 6;
+    ``u`` may be 0 (the terminal step). One network evaluation.
+    """
+    t_b = _per_sample(t, x)
+    u_b = _per_sample(u, x)
+    slope = (x - denoise(x, t)) / t_b
+    return x + (u_b - t_b) * slope
+
+
+def heun_step(
+    denoise: DenoiseFn, x: torch.Tensor, t: torch.Tensor, u: torch.Tensor
+) -> torch.Tensor:
+    """Final Alg. 2 (``HeunStep``): one Heun step from level ``t`` to ``u > 0``.
+
+    ``t`` and ``u`` are per-sample ``(B,)`` levels with ``t > u > 0``. The
+    arithmetic (order of operations included) is that of M-Alg. 5, lines 7-11,
+    so chaining this over the Karras grid reproduces :func:`heun_sample` bit for
+    bit. ``denoise`` must already be the sampling-time (clipped) denoiser where
+    the teacher supplies an ODE step (M-Sec. 3.3). Two network evaluations.
+    """
+    t_b = _per_sample(t, x)
+    u_b = _per_sample(u, x)
+    slope = (x - denoise(x, t)) / t_b
+    x_next = x + (u_b - t_b) * slope
+    slope_next = (x_next - denoise(x_next, u)) / u_b
+    return x + (u_b - t_b) * 0.5 * (slope + slope_next)
+
+
+def euler_sample(
+    denoise: DenoiseFn,
+    x_init: torch.Tensor,
+    sigmas: torch.Tensor,
+    return_trajectory: bool = False,
+) -> torch.Tensor | list[torch.Tensor]:
+    """Final Alg. 6 (``EulerSample``): first-order sampler on the Karras grid.
+
+    ``sigmas`` holds the ``N + 1`` levels of :func:`karras_sigmas` (terminal 0
+    included), exactly as for :func:`heun_sample`; ``denoise(x, sigma)`` takes a
+    ``(B,)`` sigma tensor and is the clipped denoiser when the sampler serves as
+    the few-step teacher control. ``N`` network evaluations. Returns ``x_N`` or,
+    with ``return_trajectory``, the list ``[x_0, ..., x_N]``.
+    """
+    batch = x_init.shape[0]
+    x = x_init
+    trajectory = [x]
+    for i in range(sigmas.shape[0] - 1):
+        t_cur = sigmas[i].to(device=x.device, dtype=x.dtype)
+        t_next = sigmas[i + 1].to(device=x.device, dtype=x.dtype)
+        x = euler_step(denoise, x, t_cur.expand(batch), t_next.expand(batch))
         trajectory.append(x)
     return trajectory if return_trajectory else x
