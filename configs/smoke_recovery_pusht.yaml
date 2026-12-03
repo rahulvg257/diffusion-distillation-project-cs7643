@@ -1,0 +1,15 @@
+# Tiny recovery study for plumbing checks on CPU (use with the smoke checkpoints).
+# Not an experiment.
+latency:
+  n_warmup: 2
+  n_measure: 5
+recovery:
+  n_snapshot_seeds: 2
+  snapshot_step: 10
+  levels: [0.0, 10.0]
+  max_steps: 16
+  arms: [T-H18, S-1, T-1]
+  live_arms: [T-H18, S-1]
+  action_gap_draws: 2
+  action_gap_batch_histories: 4
+  bootstrap_samples: 200

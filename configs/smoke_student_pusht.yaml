@@ -1,0 +1,29 @@
+# Tiny student distillation for plumbing checks on CPU. Needs the smoke teacher:
+#   uv run python -m diff_dist.train --config configs/smoke_pusht.yaml
+# Not a training recipe.
+data:
+  zarr_path: data/pusht/pusht_cchi_v7_replay.zarr
+  num_workers: 0
+  pin_memory: false
+unet:
+  down_dims: [16, 32, 64]
+sampler:
+  kind: student
+optim:
+  warmup_steps: 2
+train:
+  epochs: 1
+  batch_size: 4
+  checkpoint_every_epochs: 1
+  validate_every_epochs: 1
+  device: cpu
+  output_dir: outputs/smoke_student_pusht
+  max_steps_per_epoch: 3
+  log_every_steps: 1
+eval:
+  n_val: 2
+  n_test: 2
+  max_steps: 32
+  bootstrap_samples: 100
+student:
+  teacher_checkpoint: outputs/smoke_pusht/checkpoints/best.pt

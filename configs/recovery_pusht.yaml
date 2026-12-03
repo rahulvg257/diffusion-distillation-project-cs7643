@@ -1,0 +1,23 @@
+# Latency model, perturbation-recovery study and its analysis
+# (docs/pseudocode/final/final_pusht_ctm_student_recovery.tex v0.3, Secs. 5-8).
+# Model, data and EDM settings are read from the checkpoints, not from this file.
+latency:
+  n_warmup: 20
+  n_measure: 200
+  control_period_s: 0.1       # 10 Hz control
+  stale_rule: skip            # or replay (sensitivity check)
+  noise_seed: 0
+recovery:
+  snapshot_seed_start: 100000 # the DP test seeds
+  n_snapshot_seeds: 50
+  snapshot_step: 50           # t_snap
+  levels: [0.0, 10.0, 20.0, 40.0]   # block displacement, simulator units
+  rotation: 0.0               # radians; orientation fixed (milestone protocol)
+  max_steps: 250              # S_max
+  study_seed: 0
+  arms: [T-H18, S-1, T-H8, T-H4, T-H2, T-1, T-E4, T-E8, T-E2]   # priority order
+  live_arms: [T-H18, S-1]
+  action_gap_draws: 4         # K
+  action_gap_batch_histories: 16
+  bootstrap_samples: 10000
+  bootstrap_seed: 0

@@ -1,0 +1,84 @@
+# One-step CTM student distilled from the EDM teacher on Push-T
+# (docs/pseudocode/final/final_pusht_ctm_student_recovery.tex v0.3, Sec. 8).
+# Data, encoder, U-Net widths, EDM constants, distance and sampler clipping must
+# equal the teacher checkpoint's (final Alg. 4, lines 2-3); the run aborts otherwise.
+data:
+  zarr_path: data/pusht/pusht_cchi_v7_replay.zarr
+  val_fraction: 0.10
+  split_seed: 42
+  max_train_episodes: null
+  obs_horizon: 2
+  pred_horizon: 16
+  action_horizon: 8
+  image_size: 96
+  crop_size: 84
+  num_workers: 8
+  persistent_workers: false
+  pin_memory: true
+encoder:
+  num_keypoints: 32
+  feature_dim: 64
+  group_norm_channels_per_group: 16
+  softmax_temperature: 1.0
+unet:
+  down_dims: [512, 1024, 2048]
+  kernel_size: 5
+  n_groups: 8
+  noise_embed_dim: 128
+edm:
+  sigma_data: 0.5
+  p_mean: -1.2
+  p_std: 1.2
+  sigma_min: 0.002
+  sigma_max: 80.0
+  rho: 7.0
+sampler:
+  num_steps: 18
+  clip_denoised: true
+  kind: student               # validation evaluates the one-step student
+loss:
+  distance: pseudo_huber
+  pseudo_huber_c_factor: 0.00054
+ema:                          # evaluation EMA: DP schedule, as the teacher
+  inv_gamma: 1.0
+  power: 0.75
+  min_value: 0.0
+  max_value: 0.9999
+  update_after_step: 0
+optim:                        # as the teacher (and CP code's student config)
+  lr: 1.0e-4
+  weight_decay: 1.0e-6
+  betas: [0.95, 0.999]
+  eps: 1.0e-8
+  warmup_steps: 500
+train:
+  seed: 42
+  epochs: 100                 # E_S; fixed after the timing probe, before the main run
+  batch_size: 64
+  checkpoint_every_epochs: 10
+  validate_every_epochs: 10   # k_val
+  device: auto
+  output_dir: outputs/student_pusht
+  max_steps_per_epoch: null
+  log_every_steps: 50
+eval:
+  test_seed_start: 100000
+  n_test: 50
+  val_seed_start: 200000
+  n_val: 20
+  max_steps: 300
+  success_threshold: 0.95
+  bootstrap_samples: 1000
+  bootstrap_seed: 0
+student:
+  teacher_checkpoint: outputs/teacher_pusht_seed42/checkpoints/best.pt
+  n_levels: 18                # M: the teacher's sampling grid (Karras, rho = 7)
+  dropout: 0.2                # training only (CP)
+  target_decay: 0.0           # mu (CP code)
+  dsm_target: diagonal        # g(x, t, t) (CTM); or jump_to_min
+  dsm_weight: adaptive        # final Eq. 3 (CTM); or a fixed float
+  ctm_scale: 1.0              # alpha
+  dsm_scale: 1.0              # beta
+  adaptive_weight_eps: 1.0e-8
+  dsm_ramp_max: 0.7           # xi ~ U[0, 0.7] (CTM App. D / CP code)
+  prior_scale: null           # null = sigma_max, the teacher's draw
